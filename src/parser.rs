@@ -178,7 +178,7 @@ impl<'a> Parser<'a> {
                         let _comment = self.parse_comment()?;
                         // We don't add comments to children, they go to the ConfUnit
                     }
-                    TokenType::Newline | TokenType::Whitespace => {
+                    TokenType::Newline | TokenType::Whitespace | TokenType::Continuation => {
                         self.advance()?;
                     }
                     _ => {
@@ -200,10 +200,15 @@ impl<'a> Parser<'a> {
             self.current_depth -= 1;
         } else if self.current_token.token_type == TokenType::Semicolon {
             self.advance()?; // Skip ';'
-        } else if self.current_token.token_type != TokenType::Newline
-            && self.current_token.token_type != TokenType::Eof
-            && self.current_token.token_type != TokenType::Continuation
-        {
+        } else if !matches!(
+            self.current_token.token_type,
+            TokenType::Newline
+                | TokenType::Eof
+                | TokenType::Continuation
+                | TokenType::Comment
+                | TokenType::RightCurlyBrace
+        ) {
+            // A comment or the parent's '}' also ends a directive; the caller consumes it.
             return Err(ConfError::ParserError {
                 position: self.current_token.span.start,
                 message: "Expected ';', '{', or newline".to_string(),
@@ -287,6 +292,32 @@ mod tests {
         assert_eq!(conf_unit.directives.len(), 1);
         assert_eq!(conf_unit.comments.len(), 1);
         assert_eq!(conf_unit.comments[0].content, "# Comment");
+    }
+
+    #[test]
+    fn test_parser_continuation_inside_block() {
+        let input = "a {\n  \\\n  b 1\n}";
+        let mut parser = Parser::new(input, ConfOptions::default()).unwrap();
+        let conf_unit = parser.parse().unwrap();
+        assert_eq!(conf_unit.directives[0].children.len(), 1);
+        assert_eq!(conf_unit.directives[0].children[0].name.value, "b");
+    }
+
+    #[test]
+    fn test_parser_directive_ended_by_brace_or_comment() {
+        let input = "layer { type input; size 784 }\nadd 1 # note\nlast";
+        let mut parser = Parser::new(input, ConfOptions::default()).unwrap();
+        let conf_unit = parser.parse().unwrap();
+        assert_eq!(conf_unit.directives.len(), 3);
+        assert_eq!(conf_unit.directives[0].children.len(), 2);
+        assert_eq!(
+            conf_unit.directives[0].children[1].arguments[0].value,
+            "784"
+        );
+        assert_eq!(conf_unit.comments.len(), 1);
+        // A stray '}' at the top level is still an error.
+        let mut parser = Parser::new("a }", ConfOptions::default()).unwrap();
+        assert!(parser.parse().is_err());
     }
 
     #[test]

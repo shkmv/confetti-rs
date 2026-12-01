@@ -34,7 +34,7 @@ impl FromConf for ServerConfig {
         let host = directive.children.iter()
             .find(|d| d.name.value == "host")
             .and_then(|d| d.arguments.first())
-            .map(|a| confetti_rs::__private::strip_quotes(&a.value))
+            .map(|a| a.unquoted())
             .ok_or_else(|| MapperError::MissingField("host".into()))?;
 
         let port = directive.children.iter()
@@ -137,36 +137,6 @@ pub mod parser;
 #[cfg(feature = "derive")]
 pub use confetti_derive::ConfMap;
 
-// Private module for derive macro implementation details
-#[doc(hidden)]
-pub mod __private {
-    pub fn is_option_type(type_name: &str) -> bool {
-        type_name.starts_with("core::option::Option<")
-            || type_name.starts_with("std::option::Option<")
-    }
-
-    pub fn extract_option_type(type_name: &str) -> Option<&str> {
-        if is_option_type(type_name) {
-            // Extract the inner type from Option<T>
-            let start = type_name.find('<')? + 1;
-            let end = type_name.rfind('>')?;
-            Some(&type_name[start..end])
-        } else {
-            None
-        }
-    }
-
-    pub fn strip_quotes(value: &str) -> String {
-        let result = value.to_string();
-        // Add length check to prevent panic on strings shorter than 2 characters
-        if result.starts_with('"') && result.ends_with('"') && result.len() >= 2 {
-            result[1..result.len() - 1].to_string()
-        } else {
-            result
-        }
-    }
-}
-
 /// Processes escape sequences in a string according to the Confetti specification.
 ///
 /// Per the spec, a backslash followed by any non-whitespace character produces
@@ -213,6 +183,10 @@ pub fn process_escapes(input: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct ConfArgument {
     /// The value of the argument.
+    ///
+    /// For parsed arguments this is the raw source text, quotes and escapes included;
+    /// use [`ConfArgument::unquoted`] to get the plain value. When building directives
+    /// for [`ToConf`], put the plain value here: the serializer adds quotes and escapes.
     pub value: String,
     /// The span of the argument in the source text.
     pub span: Range<usize>,
@@ -222,6 +196,24 @@ pub struct ConfArgument {
     pub is_triple_quoted: bool,
     /// Whether the argument is an expression.
     pub is_expression: bool,
+}
+
+impl ConfArgument {
+    /// Returns the plain value of a parsed argument: outer quotes (or the parentheses
+    /// of an expression) removed and escape sequences processed.
+    pub fn unquoted(&self) -> String {
+        let v = self.value.as_str();
+        let strip = |n: usize| v.get(n..v.len().saturating_sub(n)).unwrap_or("");
+        if self.is_expression {
+            strip(1).to_string()
+        } else if self.is_triple_quoted {
+            process_escapes(strip(3))
+        } else if self.is_quoted {
+            process_escapes(strip(1))
+        } else {
+            process_escapes(v)
+        }
+    }
 }
 
 /// Represents a configuration directive.
@@ -301,12 +293,6 @@ pub struct ConfOptions {
     /// Whether to forbid bidirectional formatting characters.
     /// When true (default), bidi characters will cause a lexer error.
     pub forbid_bidi_characters: bool,
-    /// Whether to require semicolons at the end of directives.
-    pub require_semicolons: bool,
-    /// Whether to allow triple-quoted strings.
-    pub allow_triple_quotes: bool,
-    /// Whether to allow line continuations with backslash.
-    pub allow_line_continuations: bool,
 }
 
 impl Default for ConfOptions {
@@ -316,9 +302,6 @@ impl Default for ConfOptions {
             allow_expression_arguments: false,
             max_depth: 100,
             forbid_bidi_characters: true, // Default: forbid bidi characters for security
-            require_semicolons: false,
-            allow_triple_quotes: true,
-            allow_line_continuations: true,
         }
     }
 }
@@ -350,7 +333,7 @@ pub fn parse(input: &str, options: ConfOptions) -> Result<ConfUnit, ConfError> {
 }
 
 // Re-export key traits from mapper module
-pub use crate::mapper::{FromConf, MapperError, MapperOptions, ToConf, ValueConverter};
+pub use crate::mapper::{FromConf, MapperError, ToConf, ValueConverter};
 
 // Create convenience wrappers for common operations
 /// Load configuration from a file into a struct.
@@ -381,7 +364,7 @@ pub use crate::mapper::{FromConf, MapperError, MapperOptions, ToConf, ValueConve
 ///         let host = directive.children.iter()
 ///             .find(|d| d.name.value == "host")
 ///             .and_then(|d| d.arguments.first())
-///             .map(|a| confetti_rs::__private::strip_quotes(&a.value))
+///             .map(|a| a.unquoted())
 ///             .ok_or_else(|| MapperError::MissingField("host".into()))?;
 ///
 ///         Ok(ServerConfig { port, host })
@@ -425,7 +408,7 @@ pub fn from_file<T: FromConf, P: AsRef<std::path::Path>>(
 ///         let host = directive.children.iter()
 ///             .find(|d| d.name.value == "host")
 ///             .and_then(|d| d.arguments.first())
-///             .map(|a| confetti_rs::__private::strip_quotes(&a.value))
+///             .map(|a| a.unquoted())
 ///             .ok_or_else(|| MapperError::MissingField("host".into()))?;
 ///
 ///         Ok(ServerConfig { port, host })
@@ -719,11 +702,7 @@ mod tests {
     #[test]
     fn test_parse_line_continuation() {
         let input = "server \\\nexample.com;";
-        let options = ConfOptions {
-            allow_line_continuations: true,
-            ..ConfOptions::default()
-        };
-        let result = parse(input, options);
+        let result = parse(input, ConfOptions::default());
         assert!(result.is_ok());
         let conf_unit = result.unwrap();
         assert_eq!(conf_unit.directives.len(), 1);

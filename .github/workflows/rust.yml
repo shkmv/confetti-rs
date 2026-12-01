@@ -28,7 +28,9 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Run tests
-        run: cargo test --all-features
+        run: cargo test --all-features --workspace
+      - name: Run examples
+        run: for e in examples/*.rs; do cargo run --all-features --example "$(basename "$e" .rs)" || exit 1; done
 
   lints:
     name: Lints

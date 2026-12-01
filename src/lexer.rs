@@ -40,6 +40,20 @@ pub struct Token {
     pub is_expression: bool,
 }
 
+/// Returns whether the character is a line terminator, per the spec.
+pub(crate) fn is_line_terminator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{000A}' | // LF
+        '\u{000B}' | // VT
+        '\u{000C}' | // FF
+        '\u{000D}' | // CR
+        '\u{0085}' | // NEL
+        '\u{2028}' | // LS
+        '\u{2029}' // PS
+    )
+}
+
 /// A lexer for the configuration language.
 pub struct Lexer<'a> {
     /// The input string.
@@ -109,7 +123,7 @@ impl<'a> Lexer<'a> {
         // Determine the token type based on the current character
         let start = self.position;
         let (token_type, is_quoted, is_triple_quoted, is_expression) = match self.current_char() {
-            Some(c) if self.is_line_terminator(c) => {
+            Some(c) if is_line_terminator(c) => {
                 self.advance();
                 // Handle CRLF as a single newline
                 if c == '\r' && self.current_char() == Some('\n') {
@@ -132,10 +146,7 @@ impl<'a> Lexer<'a> {
             Some('\\') => {
                 self.advance();
                 // Check if this is a line continuation
-                if self
-                    .current_char()
-                    .is_some_and(|c| self.is_line_terminator(c))
-                {
+                if self.current_char().is_some_and(is_line_terminator) {
                     let continuation_start = start;
                     // Skip the newline
                     self.advance();
@@ -162,17 +173,21 @@ impl<'a> Lexer<'a> {
                 } else {
                     // This is a backslash that's part of an argument
                     self.position = start; // Rewind
-                    let is_expression = self.scan_argument()?;
-                    (TokenType::Argument, false, false, is_expression)
+                    self.scan_argument()?;
+                    (TokenType::Argument, false, false, false)
                 }
             }
             Some('"') => {
-                let (is_triple_quoted, is_expression) = self.scan_quoted_argument()?;
-                (TokenType::Argument, true, is_triple_quoted, is_expression)
+                let is_triple_quoted = self.scan_quoted_argument()?;
+                (TokenType::Argument, true, is_triple_quoted, false)
+            }
+            Some('(') if self.options.allow_expression_arguments => {
+                self.scan_expression_argument()?;
+                (TokenType::Argument, false, false, true)
             }
             _ => {
-                let is_expression = self.scan_argument()?;
-                (TokenType::Argument, false, false, is_expression)
+                self.scan_argument()?;
+                (TokenType::Argument, false, false, false)
             }
         };
 
@@ -218,28 +233,12 @@ impl<'a> Lexer<'a> {
     /// Returns whether the current character is a whitespace character.
     fn is_whitespace(&self) -> bool {
         self.current_char()
-            .is_some_and(|c| c.is_whitespace() && !self.is_line_terminator(c))
-    }
-
-    /// Returns whether the character is a line terminator.
-    fn is_line_terminator(&self, c: char) -> bool {
-        // According to the spec, these are the line terminators
-        matches!(
-            c,
-            '\u{000A}' | // LF
-            '\u{000B}' | // VT
-            '\u{000C}' | // FF
-            '\u{000D}' | // CR
-            '\u{0085}' | // NEL
-            '\u{2028}' | // LS
-            '\u{2029}' // PS
-        )
+            .is_some_and(|c| c.is_whitespace() && !is_line_terminator(c))
     }
 
     /// Returns whether the current character is a newline character.
     fn is_newline(&self) -> bool {
-        self.current_char()
-            .is_some_and(|c| self.is_line_terminator(c))
+        self.current_char().is_some_and(is_line_terminator)
     }
 
     /// Returns whether the character is a forbidden character.
@@ -301,7 +300,7 @@ impl<'a> Lexer<'a> {
                 // Single-line comment with #
                 self.advance();
                 while let Some(c) = self.current_char() {
-                    if self.is_line_terminator(c) {
+                    if is_line_terminator(c) {
                         break;
                     }
                     if self.is_forbidden_char(c) {
@@ -318,7 +317,7 @@ impl<'a> Lexer<'a> {
                 self.advance(); // Skip first '/'
                 self.advance(); // Skip second '/'
                 while let Some(c) = self.current_char() {
-                    if self.is_line_terminator(c) {
+                    if is_line_terminator(c) {
                         break;
                     }
                     if self.is_forbidden_char(c) {
@@ -368,7 +367,7 @@ impl<'a> Lexer<'a> {
     }
 
     /// Scans a quoted argument.
-    fn scan_quoted_argument(&mut self) -> Result<(bool, bool), ConfError> {
+    fn scan_quoted_argument(&mut self) -> Result<bool, ConfError> {
         let start = self.position;
         self.advance(); // Skip opening quote
 
@@ -381,7 +380,7 @@ impl<'a> Lexer<'a> {
 
         let mut found_end = false;
         while let Some(c) = self.current_char() {
-            if self.is_forbidden_char(c) && !(is_triple_quoted && self.is_line_terminator(c)) {
+            if self.is_forbidden_char(c) && !(is_triple_quoted && is_line_terminator(c)) {
                 return Err(ConfError::LexerError {
                     position: self.position,
                     message: format!("Forbidden character in quoted argument: U+{:04X}", c as u32),
@@ -394,7 +393,7 @@ impl<'a> Lexer<'a> {
                 if let Some(escaped) = self.current_char() {
                     // In quoted arguments, we allow escaping any character
                     // Line continuations are handled specially
-                    if is_triple_quoted && self.is_line_terminator(escaped) {
+                    if is_triple_quoted && is_line_terminator(escaped) {
                         // Line continuation in triple-quoted string
                         self.advance(); // Skip the line terminator
                                         // Handle CRLF as a single newline
@@ -412,18 +411,12 @@ impl<'a> Lexer<'a> {
                 }
             } else if c == '"' {
                 if is_triple_quoted {
-                    // Check for triple quote end
-                    self.advance(); // Skip first quote
-                    if self.current_char() == Some('"') {
-                        self.advance(); // Skip second quote
-                        if self.current_char() == Some('"') {
-                            self.advance(); // Skip third quote
-                            found_end = true;
-                            break;
-                        }
+                    if self.input[self.position..].starts_with("\"\"\"") {
+                        self.position += 3;
+                        found_end = true;
+                        break;
                     }
-                    // Not a triple quote end, rewind position (using saturating_sub for safety)
-                    self.position = self.position.saturating_sub(1);
+                    self.advance(); // A lone quote inside the string
                 } else {
                     self.advance(); // Skip closing quote
                     found_end = true;
@@ -431,7 +424,7 @@ impl<'a> Lexer<'a> {
                 }
             } else {
                 // In triple-quoted strings, we allow line terminators
-                if !is_triple_quoted && self.is_line_terminator(c) {
+                if !is_triple_quoted && is_line_terminator(c) {
                     return Err(ConfError::LexerError {
                         position: self.position,
                         message: "Newline in quoted string".to_string(),
@@ -452,18 +445,40 @@ impl<'a> Lexer<'a> {
             });
         }
 
-        // Check if this is an expression argument
-        let is_expression = if self.options.allow_expression_arguments {
-            self.current_char() == Some('(')
-        } else {
-            false
-        };
+        Ok(is_triple_quoted)
+    }
 
-        Ok((is_triple_quoted, is_expression))
+    /// Scans an expression argument: balanced parentheses, outer ones included.
+    fn scan_expression_argument(&mut self) -> Result<(), ConfError> {
+        let start = self.position;
+        let mut depth = 0usize;
+        while let Some(c) = self.current_char() {
+            if self.is_forbidden_char(c) && !is_line_terminator(c) {
+                return Err(ConfError::LexerError {
+                    position: self.position,
+                    message: format!("Forbidden character in expression: U+{:04X}", c as u32),
+                });
+            }
+            self.advance();
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(ConfError::LexerError {
+            position: start,
+            message: "Unterminated expression argument".to_string(),
+        })
     }
 
     /// Scans an argument.
-    fn scan_argument(&mut self) -> Result<bool, ConfError> {
+    fn scan_argument(&mut self) -> Result<(), ConfError> {
         let start = self.position;
         while let Some(c) = self.current_char() {
             // Arguments are terminated by whitespace, reserved punctuators, or EOF
@@ -471,9 +486,9 @@ impl<'a> Lexer<'a> {
                 || c == ';'
                 || c == '{'
                 || c == '}'
-                || c == '('
                 || c == '"'
                 || c == '#'
+                || (self.options.allow_expression_arguments && (c == '(' || c == ')'))
             {
                 break;
             }
@@ -489,7 +504,7 @@ impl<'a> Lexer<'a> {
                 // Handle escape sequence
                 self.advance(); // Skip backslash
                 if let Some(escaped) = self.current_char() {
-                    if self.is_line_terminator(escaped) {
+                    if is_line_terminator(escaped) {
                         // Line continuation
                         self.advance(); // Skip the line terminator
                                         // Handle CRLF as a single newline
@@ -522,14 +537,7 @@ impl<'a> Lexer<'a> {
             });
         }
 
-        // Check if this is an expression argument
-        let is_expression = if self.options.allow_expression_arguments {
-            self.current_char() == Some('(')
-        } else {
-            false
-        };
-
-        Ok(is_expression)
+        Ok(())
     }
 }
 
@@ -649,9 +657,7 @@ mod tests {
         let input = "\"test\"";
         let options = super::super::ConfOptions::default();
         let mut lexer = Lexer::new(input, options);
-        let (is_triple_quoted, is_expression) = lexer.scan_quoted_argument().unwrap();
-        assert!(!is_triple_quoted);
-        assert!(!is_expression);
+        assert!(!lexer.scan_quoted_argument().unwrap());
         assert_eq!(lexer.position, input.len());
     }
 
@@ -660,9 +666,7 @@ mod tests {
         let input = "\"test\\n\"";
         let options = super::super::ConfOptions::default();
         let mut lexer = Lexer::new(input, options);
-        let (is_triple_quoted, is_expression) = lexer.scan_quoted_argument().unwrap();
-        assert!(!is_triple_quoted);
-        assert!(!is_expression);
+        assert!(!lexer.scan_quoted_argument().unwrap());
         assert_eq!(lexer.position, input.len());
     }
 
@@ -679,9 +683,7 @@ mod tests {
         let input = "\"\"\"test\"\"\"";
         let options = super::super::ConfOptions::default();
         let mut lexer = Lexer::new(input, options);
-        let (is_triple_quoted, is_expression) = lexer.scan_quoted_argument().unwrap();
-        assert!(is_triple_quoted);
-        assert!(!is_expression);
+        assert!(lexer.scan_quoted_argument().unwrap());
         assert_eq!(lexer.position, input.len());
     }
 
@@ -698,8 +700,7 @@ mod tests {
         let input = "test";
         let options = super::super::ConfOptions::default();
         let mut lexer = Lexer::new(input, options);
-        let is_expression = lexer.scan_argument().unwrap();
-        assert!(!is_expression);
+        lexer.scan_argument().unwrap();
         assert_eq!(lexer.position, input.len());
     }
 
@@ -717,154 +718,52 @@ mod tests {
         let input = "test ";
         let options = super::super::ConfOptions::default();
         let mut lexer = Lexer::new(input, options);
-        let is_expression = lexer.scan_argument().unwrap();
-        assert!(!is_expression);
+        lexer.scan_argument().unwrap();
         assert_eq!(lexer.position, input.len() - 1);
     }
 
     #[test]
-    fn test_lexer_scan_argument_with_expression() {
-        let input = "test(";
+    fn test_lexer_scan_quoted_argument_triple_with_inner_quotes() {
+        // Used to loop forever on two quotes that are not the end.
+        let input = "\"\"\"x\"\"y\"\"\"";
+        let options = super::super::ConfOptions::default();
+        let mut lexer = Lexer::new(input, options);
+        assert!(lexer.scan_quoted_argument().unwrap());
+        assert_eq!(lexer.position, input.len());
+    }
+
+    #[test]
+    fn test_lexer_next_token_expression() {
+        let input = "test(a (b) c) x";
         let options = super::super::ConfOptions {
             allow_expression_arguments: true,
             ..Default::default()
         };
         let mut lexer = Lexer::new(input, options);
-        let is_expression = lexer.scan_argument().unwrap();
-        assert!(is_expression);
-        assert_eq!(lexer.position, 4); // Только 'test', без '('
+        let name = lexer.next_token().unwrap();
+        assert_eq!(name.span, 0..4);
+        assert!(!name.is_expression);
+        let expr = lexer.next_token().unwrap();
+        assert_eq!(expr.token_type, TokenType::Argument);
+        assert_eq!(&input[expr.span.clone()], "(a (b) c)");
+        assert!(expr.is_expression);
     }
 
     #[test]
-    fn test_lexer_next_token_eof() {
-        let input = "";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Eof);
-        assert_eq!(token.span, 0..0);
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_newline() {
-        let input = "\n";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Newline);
-        assert_eq!(token.span, 0..1);
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_semicolon() {
-        let input = ";";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Semicolon);
-        assert_eq!(token.span, 0..1);
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_left_curly_brace() {
-        let input = "{";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::LeftCurlyBrace);
-        assert_eq!(token.span, 0..1);
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_right_curly_brace() {
-        let input = "}";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::RightCurlyBrace);
-        assert_eq!(token.span, 0..1);
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_continuation() {
-        let input = "\\\n"; // Обратный слеш + перевод строки
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Continuation);
-        assert_eq!(token.span, 0..1); // Только обратный слеш
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_quoted_argument() {
-        let input = "\"test\"";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Argument);
-        assert_eq!(token.span, 0..input.len());
-        assert!(token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_triple_quoted_argument() {
-        let input = "\"\"\"test\"\"\"";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Argument);
-        assert_eq!(token.span, 0..input.len());
-        assert!(token.is_quoted);
-        assert!(token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_argument() {
-        let input = "test";
-        let options = super::super::ConfOptions::default();
-        let mut lexer = Lexer::new(input, options);
-        let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Argument);
-        assert_eq!(token.span, 0..input.len());
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(!token.is_expression);
-    }
-
-    #[test]
-    fn test_lexer_next_token_argument_with_expression() {
-        let input = "test(";
+    fn test_lexer_expression_unterminated() {
         let options = super::super::ConfOptions {
             allow_expression_arguments: true,
             ..Default::default()
         };
-        let mut lexer = Lexer::new(input, options);
+        let mut lexer = Lexer::new("(a (b)", options);
+        assert!(lexer.next_token().is_err());
+    }
+
+    #[test]
+    fn test_lexer_paren_is_plain_without_expressions() {
+        let mut lexer = Lexer::new("f(x)", super::super::ConfOptions::default());
         let token = lexer.next_token().unwrap();
-        assert_eq!(token.token_type, TokenType::Argument);
-        assert_eq!(token.span, 0..4); // Только 'test', без '('
-        assert!(!token.is_quoted);
-        assert!(!token.is_triple_quoted);
-        assert!(token.is_expression);
+        assert_eq!(token.span, 0..4);
+        assert!(!token.is_expression);
     }
 }

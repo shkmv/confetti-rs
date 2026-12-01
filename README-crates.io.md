@@ -21,7 +21,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-confetti-rs = { version = "0.1.1", features = ["derive"] }
+confetti-rs = { version = "0.2.0", features = ["derive"] }
 ```
 
 ## Basic Usage
