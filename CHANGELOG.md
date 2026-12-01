@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-01
+
+### Fixed
+- Triple-quoted strings with two quotes in a row inside (`"""x""y"""`) no longer hang the lexer.
+- The derive macro now reads plain values: `host "localhost"` gives `localhost`, not `"localhost"`.
+  Quoted numbers such as `port "8080"` also work.
+- Serialization escapes `"` and `\`, and writes values with line breaks in triple quotes,
+  so `to_string` output always parses back to the same values.
+- Serialization no longer drops trailing commas or outer quotes from string values.
+- `allow_expression_arguments` now reads a balanced `( ... )` as one argument
+  (`is_expression` marks that argument). Without the option, `(` is an ordinary character.
+- A directive may end at the parent's `}` or at a comment on the same line
+  (`layer { size 784 }`, `add 1 # note`).
+- A line continuation at the start of a line inside a block is accepted.
+
+### Changed (breaking)
+- `Vec<T>` fields are written and read as one argument per item (`tags "a" "b";`) instead of
+  one comma-separated string. Items may now contain commas.
+- `FromConf::from_str` returns an error if the input has more than one top-level directive.
+- Removed options that had no effect: `ConfOptions::{require_semicolons, allow_triple_quotes,
+  allow_line_continuations}` and `MapperOptions`.
+- Removed the hidden `__private` module; use `ConfArgument::unquoted()` instead of `strip_quotes`.
+
+### Added
+- `ConfArgument::unquoted()` returns the plain value of a parsed argument.
+- `ValueConverter::from_conf_args` / `to_conf_args` (with default implementations) map a value
+  to a directive's whole argument list.
+
 ## [0.1.1] - 2025-05-02
 
 ### Fixed

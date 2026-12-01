@@ -4,7 +4,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::{parse, ConfDirective, ConfOptions};
+use crate::lexer::is_line_terminator;
+use crate::{parse, ConfArgument, ConfDirective, ConfOptions};
 
 /// Error type for mapping operations
 #[derive(Debug)]
@@ -52,16 +53,17 @@ pub trait FromConf: Sized {
     /// Convert from a configuration directive to the implementing type
     fn from_directive(directive: &ConfDirective) -> Result<Self, MapperError>;
 
-    /// Create an instance from a configuration string
+    /// Create an instance from a configuration string with exactly one top-level directive
     fn from_str(s: &str) -> Result<Self, MapperError> {
-        let options = MapperOptions::default().parser_options;
-        let conf_unit = parse(s, options)?;
-
-        if conf_unit.directives.is_empty() {
-            return Err(MapperError::ParseError("No directives found".into()));
+        let conf_unit = parse(s, ConfOptions::default())?;
+        match conf_unit.directives.as_slice() {
+            [directive] => Self::from_directive(directive),
+            [] => Err(MapperError::ParseError("No directives found".into())),
+            more => Err(MapperError::ParseError(format!(
+                "Expected one top-level directive, found {}",
+                more.len()
+            ))),
         }
-
-        Self::from_directive(&conf_unit.directives[0])
     }
 
     /// Create an instance from a file
@@ -79,11 +81,8 @@ pub trait ToConf {
     /// Convert the implementing type to a configuration string
     fn to_string(&self) -> Result<String, MapperError> {
         let directive = self.to_directive()?;
-
-        // Simple serialization for now - can be enhanced later
         let mut result = String::new();
-        serialize_directive(&directive, &mut result, 0)?;
-
+        serialize_directive(&directive, &mut result, 0);
         Ok(result)
     }
 
@@ -95,58 +94,16 @@ pub trait ToConf {
     }
 }
 
-/// Options for mapper configuration
-#[derive(Debug, Clone)]
-pub struct MapperOptions {
-    /// Options for the parser
-    pub parser_options: ConfOptions,
-    /// Whether field names should be converted to kebab-case in the config
-    pub use_kebab_case: bool,
-    /// Indentation string to use when writing configs (defaults to 2 spaces)
-    pub indent: String,
-}
-
-impl Default for MapperOptions {
-    fn default() -> Self {
-        Self {
-            parser_options: ConfOptions::default(),
-            use_kebab_case: false,
-            indent: "  ".to_string(),
-        }
-    }
-}
-
-// Private helper function to serialize a directive
-fn serialize_directive(
-    directive: &ConfDirective,
-    output: &mut String,
-    depth: usize,
-) -> Result<(), MapperError> {
-    // Get indent string based on depth
+// Writes a directive built by `ToConf`: quoted argument values are plain text.
+fn serialize_directive(directive: &ConfDirective, output: &mut String, depth: usize) {
     let indent = "  ".repeat(depth);
-
-    // Write directive name
     output.push_str(&indent);
     output.push_str(&directive.name.value);
 
-    // Write arguments
     for arg in &directive.arguments {
         output.push(' ');
         if arg.is_quoted {
-            output.push('"');
-            // Remove quotes if they already exist in the value (with length safety check)
-            let mut value =
-                if arg.value.starts_with('"') && arg.value.ends_with('"') && arg.value.len() >= 2 {
-                    arg.value[1..arg.value.len() - 1].to_string()
-                } else {
-                    arg.value.clone()
-                };
-
-            // Remove trailing commas from string values
-            value = value.trim_end_matches(',').to_string();
-
-            output.push_str(&value);
-            output.push('"');
+            push_quoted(output, &arg.value);
         } else {
             output.push_str(&arg.value);
         }
@@ -156,34 +113,66 @@ fn serialize_directive(
         output.push_str(";\n");
     } else {
         output.push_str(" {\n");
-
-        // Write children
         for child in &directive.children {
-            serialize_directive(child, output, depth + 1)?;
+            serialize_directive(child, output, depth + 1);
         }
-
         output.push_str(&indent);
         output.push_str("}\n");
     }
+}
 
-    Ok(())
+// Quotes and escapes a value so that `ConfArgument::unquoted` gives it back.
+fn push_quoted(output: &mut String, value: &str) {
+    // Line breaks are only allowed inside triple quotes.
+    let quote = if value.contains(is_line_terminator) {
+        "\"\"\""
+    } else {
+        "\""
+    };
+    output.push_str(quote);
+    for c in value.chars() {
+        if c == '\\' || c == '"' {
+            output.push('\\');
+        }
+        output.push(c);
+    }
+    output.push_str(quote);
 }
 
 /// Value converter trait for converting between config strings and Rust types
 pub trait ValueConverter: Sized {
-    /// Convert from a string to this type
+    /// Convert from a plain (unquoted, unescaped) string to this type
     fn from_conf_value(value: &str) -> Result<Self, MapperError>;
 
-    /// Convert this type to a string representation
+    /// Convert this type to a plain string representation
     fn to_conf_value(&self) -> Result<String, MapperError>;
 
     /// Determine if this type requires quotes when serialized
     fn requires_quotes(&self) -> bool {
         true // By default all types require quotes, except for those that override this method
     }
-}
 
-// Implementation for primitive types
+    /// Read the value from a directive's parsed arguments. Default: the first argument.
+    fn from_conf_args(args: &[ConfArgument]) -> Result<Self, MapperError> {
+        match args.first() {
+            Some(arg) => Self::from_conf_value(&arg.unquoted()),
+            None => Err(MapperError::ConversionError(
+                "Expected a value, found none".into(),
+            )),
+        }
+    }
+
+    /// Write the value as a directive's arguments. Default: one argument.
+    fn to_conf_args(&self) -> Result<Vec<ConfArgument>, MapperError> {
+        Ok(vec![ConfArgument {
+            value: self.to_conf_value()?,
+            span: 0..0,
+            is_quoted: self.requires_quotes(),
+            is_triple_quoted: false,
+            is_expression: false,
+        }])
+    }
+}
 
 impl ValueConverter for String {
     fn from_conf_value(value: &str) -> Result<Self, MapperError> {
@@ -191,21 +180,7 @@ impl ValueConverter for String {
     }
 
     fn to_conf_value(&self) -> Result<String, MapperError> {
-        // Remove leading and trailing quotes if they exist (with length safety check)
-        let value = if self.starts_with('"') && self.ends_with('"') && self.len() >= 2 {
-            &self[1..self.len() - 1]
-        } else {
-            &self[..]
-        };
-
-        // Remove trailing commas
-        let value = value.trim_end_matches(',');
-
-        Ok(value.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        true
+        Ok(self.clone())
     }
 }
 
@@ -230,229 +205,32 @@ impl ValueConverter for bool {
     }
 }
 
-impl ValueConverter for i32 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<i32>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to i32: {}", value, e))
-        })
-    }
+macro_rules! impl_number {
+    ($($t:ty),*) => {$(
+        impl ValueConverter for $t {
+            fn from_conf_value(value: &str) -> Result<Self, MapperError> {
+                value.parse::<$t>().map_err(|e| {
+                    MapperError::ConversionError(format!(
+                        "Cannot convert '{}' to {}: {}",
+                        value,
+                        stringify!($t),
+                        e
+                    ))
+                })
+            }
 
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
+            fn to_conf_value(&self) -> Result<String, MapperError> {
+                Ok(self.to_string())
+            }
 
-    fn requires_quotes(&self) -> bool {
-        false
-    }
+            fn requires_quotes(&self) -> bool {
+                false
+            }
+        }
+    )*};
 }
 
-impl ValueConverter for f64 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<f64>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to f64: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for f32 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<f32>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to f32: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for i8 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<i8>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to i8: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for i16 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<i16>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to i16: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for i64 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<i64>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to i64: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for i128 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<i128>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to i128: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for isize {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<isize>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to isize: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for u8 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<u8>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to u8: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for u16 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<u16>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to u16: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for u32 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<u32>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to u32: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for u64 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<u64>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to u64: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for u128 {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<u128>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to u128: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
-
-impl ValueConverter for usize {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        value.parse::<usize>().map_err(|e| {
-            MapperError::ConversionError(format!("Cannot convert '{}' to usize: {}", value, e))
-        })
-    }
-
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        Ok(self.to_string())
-    }
-
-    fn requires_quotes(&self) -> bool {
-        false
-    }
-}
+impl_number!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64);
 
 impl ValueConverter for char {
     fn from_conf_value(value: &str) -> Result<Self, MapperError> {
@@ -513,208 +291,168 @@ impl<T: ValueConverter> ValueConverter for Option<T> {
             None => false,
         }
     }
-}
 
-impl<T: ValueConverter> ValueConverter for Vec<T> {
-    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
-        let values = value
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| T::from_conf_value(s))
-            .collect::<Result<Vec<T>, _>>()?;
-
-        Ok(values)
+    fn from_conf_args(args: &[ConfArgument]) -> Result<Self, MapperError> {
+        if args.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(T::from_conf_args(args)?))
+        }
     }
 
-    fn to_conf_value(&self) -> Result<String, MapperError> {
-        let values: Result<Vec<String>, _> = self.iter().map(|val| val.to_conf_value()).collect();
+    fn to_conf_args(&self) -> Result<Vec<ConfArgument>, MapperError> {
+        match self {
+            Some(val) => val.to_conf_args(),
+            None => Ok(vec![]),
+        }
+    }
+}
 
-        Ok(values?.join(", "))
+/// A list is written as one argument per item: `tags "a" "b";`.
+impl<T: ValueConverter> ValueConverter for Vec<T> {
+    /// A single value is a list with one item.
+    fn from_conf_value(value: &str) -> Result<Self, MapperError> {
+        Ok(vec![T::from_conf_value(value)?])
+    }
+
+    /// Only a one-item list fits in one string; use `to_conf_args` for the rest.
+    fn to_conf_value(&self) -> Result<String, MapperError> {
+        match self.as_slice() {
+            [one] => one.to_conf_value(),
+            _ => Err(MapperError::SerializeError(format!(
+                "A list with {} items cannot be one value; use to_conf_args",
+                self.len()
+            ))),
+        }
     }
 
     fn requires_quotes(&self) -> bool {
-        // Vec always serializes as a string with commas
-        true
+        self.first().is_none_or(T::requires_quotes)
+    }
+
+    fn from_conf_args(args: &[ConfArgument]) -> Result<Self, MapperError> {
+        args.iter()
+            .map(|arg| T::from_conf_value(&arg.unquoted()))
+            .collect()
+    }
+
+    fn to_conf_args(&self) -> Result<Vec<ConfArgument>, MapperError> {
+        let mut args = Vec::with_capacity(self.len());
+        for item in self {
+            args.extend(item.to_conf_args()?);
+        }
+        Ok(args)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConfArgument, ConfDirective};
 
-    #[test]
-    fn test_serialize_string_without_comma() {
-        // Create a test directive with a string value that has a comma
-        let directive = ConfDirective {
-            name: ConfArgument {
-                value: "TestConfig".to_string(),
-                span: 0..0,
-                is_quoted: false,
-                is_triple_quoted: false,
-                is_expression: false,
-            },
-            arguments: vec![],
-            children: vec![ConfDirective {
-                name: ConfArgument {
-                    value: "host".to_string(),
-                    span: 0..0,
-                    is_quoted: false,
-                    is_triple_quoted: false,
-                    is_expression: false,
-                },
-                arguments: vec![ConfArgument {
-                    value: "127.0.0.1,".to_string(),
-                    span: 0..0,
-                    is_quoted: true,
-                    is_triple_quoted: false,
-                    is_expression: false,
-                }],
-                children: vec![],
-            }],
-        };
-
-        // Serialize the directive
-        let mut output = String::new();
-        serialize_directive(&directive, &mut output, 0).unwrap();
-
-        // Verify the output has the comma removed
-        assert!(output.contains("\"127.0.0.1\""));
-        assert!(!output.contains("\"127.0.0.1,\""));
+    fn arg(value: &str, is_quoted: bool) -> ConfArgument {
+        ConfArgument {
+            value: value.to_string(),
+            span: 0..0,
+            is_quoted,
+            is_triple_quoted: false,
+            is_expression: false,
+        }
     }
 
-    #[test]
-    fn test_serialize_numeric_without_quotes() {
-        // Create a test directive with a numeric value
-        let directive = ConfDirective {
-            name: ConfArgument {
-                value: "TestConfig".to_string(),
-                span: 0..0,
-                is_quoted: false,
-                is_triple_quoted: false,
-                is_expression: false,
-            },
-            arguments: vec![],
-            children: vec![ConfDirective {
-                name: ConfArgument {
-                    value: "port".to_string(),
-                    span: 0..0,
-                    is_quoted: false,
-                    is_triple_quoted: false,
-                    is_expression: false,
-                },
-                arguments: vec![ConfArgument {
-                    value: "3000".to_string(),
-                    span: 0..0,
-                    is_quoted: false,
-                    is_triple_quoted: false,
-                    is_expression: false,
-                }],
-                children: vec![],
-            }],
-        };
-
-        // Serialize the directive
-        let mut output = String::new();
-        serialize_directive(&directive, &mut output, 0).unwrap();
-
-        // Verify the output has no quotes for the numeric value
-        assert!(output.contains("port 3000;"));
-        assert!(!output.contains("port \"3000\";"));
+    fn directive(name: &str, arguments: Vec<ConfArgument>) -> ConfDirective {
+        ConfDirective {
+            name: arg(name, false),
+            arguments,
+            children: vec![],
+        }
     }
 
     #[test]
     fn test_server_config_serialization() {
-        // Test case similar to the reported issue
-        let directive = ConfDirective {
-            name: ConfArgument {
-                value: "ServerConfig".to_string(),
-                span: 0..0,
-                is_quoted: false,
-                is_triple_quoted: false,
-                is_expression: false,
-            },
-            arguments: vec![],
-            children: vec![
-                ConfDirective {
-                    name: ConfArgument {
-                        value: "host".to_string(),
-                        span: 0..0,
-                        is_quoted: false,
-                        is_triple_quoted: false,
-                        is_expression: false,
-                    },
-                    arguments: vec![ConfArgument {
-                        value: "127.0.0.1,".to_string(),
-                        span: 0..0,
-                        is_quoted: true,
-                        is_triple_quoted: false,
-                        is_expression: false,
-                    }],
-                    children: vec![],
-                },
-                ConfDirective {
-                    name: ConfArgument {
-                        value: "port".to_string(),
-                        span: 0..0,
-                        is_quoted: false,
-                        is_triple_quoted: false,
-                        is_expression: false,
-                    },
-                    arguments: vec![ConfArgument {
-                        value: "3000".to_string(),
-                        span: 0..0,
-                        is_quoted: false,
-                        is_triple_quoted: false,
-                        is_expression: false,
-                    }],
-                    children: vec![],
-                },
-            ],
-        };
-
-        // Serialize the directive
+        let mut root = directive("ServerConfig", vec![]);
+        root.children = vec![
+            directive("host", vec![arg("127.0.0.1", true)]),
+            directive("port", vec![arg("3000", false)]),
+        ];
         let mut output = String::new();
-        serialize_directive(&directive, &mut output, 0).unwrap();
-
-        // Expected output should be correct
-        let expected = "ServerConfig {\n  host \"127.0.0.1\";\n  port 3000;\n}\n";
-
-        assert_eq!(output, expected);
+        serialize_directive(&root, &mut output, 0);
+        assert_eq!(
+            output,
+            "ServerConfig {\n  host \"127.0.0.1\";\n  port 3000;\n}\n"
+        );
     }
 
     #[test]
-    fn test_to_conf_value_string_with_quotes() {
-        // Test that string values with existing quotes have them removed
-        let value = "\"test value\"".to_string();
-        let result = value.to_conf_value().unwrap();
-        assert_eq!(result, "test value");
+    fn test_quoted_values_round_trip() {
+        let values = [
+            "a\"b",
+            "x,",
+            "\"quoted\"",
+            "back\\slash",
+            "two\nlines",
+            "ends with quote\"",
+            "",
+        ];
+        for value in values {
+            let mut output = String::new();
+            serialize_directive(&directive("k", vec![arg(value, true)]), &mut output, 0);
+            let unit = parse(&output, ConfOptions::default())
+                .unwrap_or_else(|e| panic!("{:?} -> {:?}: {}", value, output, e));
+            assert_eq!(
+                unit.directives[0].arguments[0].unquoted(),
+                value,
+                "{:?}",
+                output
+            );
+        }
     }
 
     #[test]
-    fn test_to_conf_value_string_with_comma() {
-        // Test that string values with trailing commas have them removed
-        let value = "test value,".to_string();
-        let result = value.to_conf_value().unwrap();
-        assert_eq!(result, "test value");
+    fn test_vec_round_trip_as_arguments() {
+        let list = vec!["a, b".to_string(), "c".to_string()];
+        let mut output = String::new();
+        serialize_directive(
+            &directive("tags", list.to_conf_args().unwrap()),
+            &mut output,
+            0,
+        );
+        assert_eq!(output, "tags \"a, b\" \"c\";\n");
+        let unit = parse(&output, ConfOptions::default()).unwrap();
+        let back = Vec::<String>::from_conf_args(&unit.directives[0].arguments).unwrap();
+        assert_eq!(back, list);
+
+        let empty: Vec<i32> = vec![];
+        assert!(empty.to_conf_args().unwrap().is_empty());
+        assert_eq!(Vec::<i32>::from_conf_args(&[]).unwrap(), empty);
+    }
+
+    #[test]
+    fn test_numbers_from_quoted_arguments() {
+        let unit = parse("port \"8080\" 1.5", ConfOptions::default()).unwrap();
+        let args = &unit.directives[0].arguments;
+        assert_eq!(u16::from_conf_args(args).unwrap(), 8080);
+        assert_eq!(f64::from_conf_value(&args[1].unquoted()).unwrap(), 1.5);
+        assert!(i8::from_conf_value("300").is_err());
+    }
+
+    #[test]
+    fn test_from_str_rejects_extra_directives() {
+        struct Any;
+        impl FromConf for Any {
+            fn from_directive(_: &ConfDirective) -> Result<Self, MapperError> {
+                Ok(Any)
+            }
+        }
+        assert!(Any::from_str("a 1").is_ok());
+        assert!(Any::from_str("").is_err());
+        assert!(Any::from_str("a 1\nb 2").is_err());
     }
 
     #[test]
     fn test_requires_quotes() {
-        // Test that string values require quotes
-        let string_value = String::from("test");
-        assert!(string_value.requires_quotes());
-
-        // Test that numeric values don't require quotes
-        let int_value = 3000;
-        assert!(!int_value.requires_quotes());
-
-        let float_value = std::f64::consts::PI;
-        assert!(!float_value.requires_quotes());
-
-        // Test that boolean values don't require quotes
-        let bool_value = true;
-        assert!(!bool_value.requires_quotes());
+        assert!(String::from("test").requires_quotes());
+        assert!(!3000.requires_quotes());
+        assert!(!std::f64::consts::PI.requires_quotes());
+        assert!(!true.requires_quotes());
     }
 }

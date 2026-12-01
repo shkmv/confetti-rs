@@ -12,7 +12,7 @@ use syn::{parse_macro_input, Attribute, Data, DeriveInput, Fields, Lit, Meta, Ne
 /// # Example
 ///
 /// ```rust
-/// use confetti_rs::ConfMap;
+/// use confetti_derive::ConfMap;
 ///
 /// #[derive(ConfMap, Debug)]
 /// struct ServerConfig {
@@ -38,97 +38,38 @@ pub fn derive_conf_map(input: TokenStream) -> TokenStream {
                 Fields::Named(fields_named) => {
                     let from_conf_fields = fields_named.named.iter().map(|field| {
                         let field_name = field.ident.as_ref().unwrap();
-                        let field_name_str = field_name.to_string();
-                        let field_type = &field.ty;
-
-                        // Check for conf_map attributes
-                        let conf_name = get_conf_name_from_attrs(&field.attrs, &field_name_str);
-                        let is_optional = is_option_type(field_type);
-
-                        if is_optional {
-                            quote! {
-                                #field_name: {
-                                    if let Some(child) = directive.children.iter().find(|d| d.name.value == #conf_name) {
-                                        if !child.arguments.is_empty() {
-                                            Some(confetti_rs::mapper::ValueConverter::from_conf_value(&child.arguments[0].value)?)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                }
-                            }
+                        let conf_name =
+                            get_conf_name_from_attrs(&field.attrs, &field_name.to_string());
+                        let when_missing = if is_option_type(&field.ty) {
+                            quote! { None }
                         } else {
                             quote! {
-                                #field_name: {
-                                    if let Some(child) = directive.children.iter().find(|d| d.name.value == #conf_name) {
-                                        if !child.arguments.is_empty() {
-                                            confetti_rs::mapper::ValueConverter::from_conf_value(&child.arguments[0].value)?
-                                        } else {
-                                            return Err(confetti_rs::mapper::MapperError::MissingField(#conf_name.to_string()));
-                                        }
-                                    } else {
-                                        return Err(confetti_rs::mapper::MapperError::MissingField(#conf_name.to_string()));
-                                    }
-                                }
+                                return Err(confetti_rs::mapper::MapperError::MissingField(#conf_name.to_string()))
+                            }
+                        };
+
+                        quote! {
+                            #field_name: match directive.children.iter().find(|d| d.name.value == #conf_name) {
+                                Some(child) => confetti_rs::mapper::ValueConverter::from_conf_args(&child.arguments)?,
+                                None => #when_missing,
                             }
                         }
                     });
 
                     let to_conf_fields = fields_named.named.iter().map(|field| {
                         let field_name = field.ident.as_ref().unwrap();
-                        let field_name_str = field_name.to_string();
-
-                        // Check for conf_map attributes
-                        let conf_name = get_conf_name_from_attrs(&field.attrs, &field_name_str);
-                        let is_optional = is_option_type(&field.ty);
-
-                        if is_optional {
-                            quote! {
-                                if let Some(value) = &self.#field_name {
-                                    let arg_value = confetti_rs::mapper::ValueConverter::to_conf_value(value)?;
-                                    // Use requires_quotes method
-                                    // Add ValueConverter trait directly to determine if quotes are needed
-                                    let is_quoted = confetti_rs::mapper::ValueConverter::requires_quotes(value);
-                                    let arg = confetti_rs::ConfArgument {
-                                        value: arg_value,
-                                        span: 0..0,
-                                        is_quoted: is_quoted,
-                                        is_triple_quoted: false,
-                                        is_expression: false,
-                                    };
-
-                                    let child = confetti_rs::ConfDirective {
-                                        name: confetti_rs::ConfArgument {
-                                            value: #conf_name.to_string(),
-                                            span: 0..0,
-                                            is_quoted: false,
-                                            is_triple_quoted: false,
-                                            is_expression: false,
-                                        },
-                                        arguments: vec![arg],
-                                        children: vec![],
-                                    };
-
-                                    children.push(child);
-                                }
-                            }
+                        let conf_name =
+                            get_conf_name_from_attrs(&field.attrs, &field_name.to_string());
+                        // A `None` option writes no child at all.
+                        let value = if is_option_type(&field.ty) {
+                            quote! { self.#field_name.as_ref() }
                         } else {
-                            quote! {
-                                let arg_value = confetti_rs::mapper::ValueConverter::to_conf_value(&self.#field_name)?;
-                                // Use requires_quotes method
-                                // Add ValueConverter trait directly to determine if quotes are needed
-                                let is_quoted = confetti_rs::mapper::ValueConverter::requires_quotes(&self.#field_name);
-                                let arg = confetti_rs::ConfArgument {
-                                    value: arg_value,
-                                    span: 0..0,
-                                    is_quoted: is_quoted,
-                                    is_triple_quoted: false,
-                                    is_expression: false,
-                                };
+                            quote! { Some(&self.#field_name) }
+                        };
 
-                                let child = confetti_rs::ConfDirective {
+                        quote! {
+                            if let Some(value) = #value {
+                                children.push(confetti_rs::ConfDirective {
                                     name: confetti_rs::ConfArgument {
                                         value: #conf_name.to_string(),
                                         span: 0..0,
@@ -136,11 +77,9 @@ pub fn derive_conf_map(input: TokenStream) -> TokenStream {
                                         is_triple_quoted: false,
                                         is_expression: false,
                                     },
-                                    arguments: vec![arg],
+                                    arguments: confetti_rs::mapper::ValueConverter::to_conf_args(value)?,
                                     children: vec![],
-                                };
-
-                                children.push(child);
+                                });
                             }
                         }
                     });

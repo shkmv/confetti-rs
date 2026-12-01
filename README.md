@@ -18,7 +18,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-confetti-rs = { version = "0.1.1", features = ["derive"] }
+confetti-rs = { version = "0.2.0", features = ["derive"] }
 ```
 
 The `derive` feature enables the derive macros for automatic configuration mapping.
@@ -283,7 +283,7 @@ Out of the box, Confetti-rs supports these types:
 - `i32`, `f64`
 - `bool`
 - `Option<T>` where T is a supported type
-- `Vec<T>` where T is a supported type
+- `Vec<T>` where T is a supported type, written as one argument per item: `tags "a" "b";`
 
 ### Implementing Custom Type Conversion
 
@@ -354,17 +354,16 @@ impl ToConf for AppConfig {
 Confetti-rs allows you to customize the parser behavior:
 
 ```rust
-use confetti_rs::{MapperOptions, parse};
+use confetti_rs::{parse, ConfOptions};
 
-let options = MapperOptions {
-    use_kebab_case: true,
-    indent: "    ".to_string(),
-    parser_options: confetti_rs::ConfOptions {
-        allow_c_style_comments: true,
-        allow_triple_quotes: true,
-        ..Default::default()
-    },
+let options = ConfOptions {
+    allow_c_style_comments: true,
+    allow_expression_arguments: true, // `if (x > y)` reads `(x > y)` as one argument
+    ..Default::default()
 };
+let conf = parse("if (x > y) { print yes }", options).unwrap();
+// Parsed values keep their raw source text; `unquoted()` gives the plain value.
+assert_eq!(conf.directives[0].arguments[0].unquoted(), "x > y");
 ```
 
 ## Error Handling
